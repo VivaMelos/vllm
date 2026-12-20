@@ -2431,7 +2431,10 @@ class Molmo2ForConditionalGeneration(
     # -- SupportsEncoderCudaGraph protocol methods --
 
     def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         # Dynamic FP8 scales mutate state across calls; keep the eager path.
         has_dynamic_fp8 = any(
@@ -2458,6 +2461,11 @@ class Molmo2ForConditionalGeneration(
                 "patch_positions",
             ],
             padding_logics={"token_pooling": _pad_token_pooling},
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    get_input_prefixes=self._encoder_input_prefixes,
+                )
+            },
             out_hidden_size=out_hidden_size,
         )
 
@@ -2466,6 +2474,22 @@ class Molmo2ForConditionalGeneration(
         info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
         assert isinstance(info, Molmo2ProcessingInfo)
         return tuple((crops, tokens) for _, crops, tokens in info.iter_image_tilings())
+
+    def _encoder_input_prefixes(
+        self, budgets: list[int], max_batch_size: int
+    ) -> dict[int, tuple[str, int]]:
+        # Two minimum-size images can share a budget with a single image
+        # that needs more crops. Specialize only the first such pair budget.
+        if max_batch_size < 2:
+            return {}
+        crops, tokens = min(self._encoder_tilings, key=lambda item: item[1])
+        budget = next((b for b in budgets if b >= 2 * tokens), None)
+        if budget is None:
+            return {}
+        costs = _min_tokens_by_crop_count(self._encoder_tilings, max_batch_size)
+        if not np.any(costs[2 * crops + 1 :] <= budget):
+            return {}
+        return {budget: ("pixel_values", 2 * crops)}
 
     def get_encoder_cudagraph_budget_range(
         self, vllm_config: VllmConfig

@@ -72,6 +72,7 @@ class BudgetGraphMetadata:
     output_buffer: torch.Tensor
     # Per-axis capture keys, empty when no extra capture axis is used.
     axis_keys: CaptureAxisKeys = ()
+    prefix_graph: tuple[str, int, torch.cuda.CUDAGraph] | None = None
 
 
 class EncoderCudaGraphManager:
@@ -345,6 +346,7 @@ class EncoderCudaGraphManager:
             )
 
         for path, budgets in self.path_token_budgets.items():
+            prefixes = self._input_prefixes(path, budgets)
             for token_budget in sorted(budgets, reverse=True):
                 if token_budget == 0:
                     continue
@@ -353,6 +355,7 @@ class EncoderCudaGraphManager:
                         token_budget,
                         path=path,
                         axis_keys=axis_keys,
+                        input_prefix=prefixes.get(token_budget),
                     )
 
         logger.info(
@@ -361,17 +364,20 @@ class EncoderCudaGraphManager:
             len(self.path_token_budgets),
         )
 
-    def _num_graphs_for_budgets(self, budgets: list[int]) -> int:
-        num_budgets = sum(1 for budget in budgets if budget != 0)
-        return num_budgets * math.prod(len(axis) for axis in self._capture_axes)
+    def _input_prefixes(
+        self, path: str, budgets: list[int]
+    ) -> dict[int, tuple[str, int]]:
+        get_prefixes = self.config.paths[path].get_input_prefixes
+        return get_prefixes(budgets, self.max_batch_size) if get_prefixes else {}
 
     def get_num_graphs_to_capture(self) -> int:
         if not self.config.modalities:
             return 0
-        return sum(
-            self._num_graphs_for_budgets(budgets)
-            for budgets in self.path_token_budgets.values()
-        )
+        count = 0
+        for path, budgets in self.path_token_budgets.items():
+            prefixes = self._input_prefixes(path, budgets)
+            count += sum(1 + (b in prefixes) for b in budgets if b)
+        return count * math.prod(len(axis) for axis in self._capture_axes)
 
     def _get_graph_set(
         self, path: str = "default"
@@ -415,6 +421,7 @@ class EncoderCudaGraphManager:
         token_budget: int,
         path: str = "default",
         axis_keys: CaptureAxisKeys = (),
+        input_prefix: tuple[str, int] | None = None,
     ):
         """Capture CUDA graph for a single token budget."""
         # Every frame yields at least one token, so a batch that fits the
@@ -466,13 +473,20 @@ class EncoderCudaGraphManager:
                 self._shared_output_buffers[share_key] = shared_out
             output_buffer = shared_out[: output.shape[0]]
 
-        graph = torch.cuda.CUDAGraph()
-        with (
-            torch.inference_mode(),
-            torch.cuda.graph(graph, pool=self.graph_pool, stream=current_stream()),
-        ):
-            output = self.model.encoder_cudagraph_forward({**values}, path=path)
-            output_buffer.copy_(output)
+        del output
+        graph = self._record_graph(values, output_buffer, path)
+        prefix_graph = None
+        if input_prefix is not None:
+            key, rows = input_prefix
+            if not 0 < rows < values[key].shape[0]:
+                raise ValueError(f"Invalid encoder graph prefix {key}[:{rows}]")
+            smaller = {**values, key: values[key][:rows]}
+            with torch.inference_mode():
+                output = self.model.encoder_cudagraph_forward({**smaller}, path=path)
+                if output.shape != output_buffer.shape:
+                    raise ValueError("Encoder input prefix changed the output shape")
+                del output
+            prefix_graph = (key, rows, self._record_graph(smaller, output_buffer, path))
 
         graph_map_key: BudgetGraphMapKey = (
             token_budget if not axis_keys else (token_budget, axis_keys)
@@ -485,7 +499,20 @@ class EncoderCudaGraphManager:
             input_buffers=values,
             output_buffer=output_buffer,
             axis_keys=axis_keys,
+            prefix_graph=prefix_graph,
         )
+
+    def _record_graph(
+        self, values: dict[str, torch.Tensor], output_buffer: torch.Tensor, path: str
+    ) -> torch.cuda.CUDAGraph:
+        graph = torch.cuda.CUDAGraph()
+        with (
+            torch.inference_mode(),
+            torch.cuda.graph(graph, pool=self.graph_pool, stream=current_stream()),
+        ):
+            output = self.model.encoder_cudagraph_forward({**values}, path=path)
+            output_buffer.copy_(output)
+        return graph
 
     def _find_smallest_fitting_budget_given_tokens(
         self, total_tokens: int, budgets: list[int] | None = None
@@ -640,7 +667,13 @@ class EncoderCudaGraphManager:
             else:
                 self._get_padding_logic(self.config, key)(buf, src)
 
-        graph_meta.graph.replay()
+        graph = graph_meta.graph
+        if graph_meta.prefix_graph is not None:
+            key, rows, smaller = graph_meta.prefix_graph
+            src = replay.values.get(key)
+            if src is not None and src.shape[0] <= rows:
+                graph = smaller
+        graph.replay()
 
         self.graph_hits += num_items
         return graph_meta.output_buffer

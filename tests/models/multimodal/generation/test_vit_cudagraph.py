@@ -642,16 +642,19 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
 def test_molmo2_encoder_cudagraph_budgets(dist_init):
     import torch
 
-    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.model_executor.model_loader.utils import initialize_model
     from vllm.model_executor.models.molmo2 import Molmo2ForConditionalGeneration
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
     config = VllmConfig(
         model_config=ModelConfig(
             MODEL_CONFIGS["molmo2"].model, trust_remote_code=True, max_model_len=4096
         )
     )
-    with set_current_vllm_config(config), torch.device("meta"):
-        model = Molmo2ForConditionalGeneration(vllm_config=config)
+    with torch.device("meta"):
+        model = initialize_model(config)
+    assert isinstance(model, Molmo2ForConditionalGeneration)
 
     def capacity(budget, batch_size=64):
         inputs = model.prepare_encoder_cudagraph_capture_inputs(
@@ -670,6 +673,27 @@ def test_molmo2_encoder_cudagraph_budgets(dist_init):
     # Two 2x2 images need ten crops at exactly 2 * 752 tokens.
     assert capacity(1504, batch_size=2) == 10
     assert capacity(4096, batch_size=1) == 9
+
+    # A pair of minimum-size images shares a budget with a single wide
+    # image. Preserve the five-crop graph and add just one shorter replay.
+    assert capacity(896) == 5
+    config.compilation_config.encoder_cudagraph_token_budgets = [410, 768, 896, 1024]
+    config.compilation_config.encoder_cudagraph_max_vision_items_per_batch = 2
+    manager = EncoderCudaGraphManager(
+        config, torch.device("meta"), torch.bfloat16, model
+    )
+    assert manager.get_num_graphs_to_capture() == 5
+    prefixes = manager.config.paths["default"].get_input_prefixes
+    assert prefixes is not None
+    assert prefixes(manager.token_budgets, 2) == {896: ("pixel_values", 4)}
+    assert prefixes([410, 820, 1024], 2) == {820: ("pixel_values", 4)}
+    assert prefixes([410, 768], 2) == {}
+
+    config.compilation_config.encoder_cudagraph_max_vision_items_per_batch = 1
+    manager = EncoderCudaGraphManager(
+        config, torch.device("meta"), torch.bfloat16, model
+    )
+    assert manager.get_num_graphs_to_capture() == 4
 
 
 def get_compilation_config(config: VitCudagraphTestConfig):

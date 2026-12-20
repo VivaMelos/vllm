@@ -57,6 +57,13 @@ class EncoderCudaGraphPathConfig:
     allow_zero_tokens: bool = False
     """Whether a batch may omit this path entirely."""
 
+    get_input_prefixes: (
+        Callable[[list[int], int], dict[int, tuple[str, int]]] | None
+    ) = None
+    """Given the path budgets and maximum batch size, optionally map selected
+    budgets to (input buffer, row count). Capture a second graph with that
+    prefix, leaving the output layout and all other input buffers unchanged."""
+
 
 @dataclass(slots=True)
 class EncoderCudaGraphConfig:
